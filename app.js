@@ -67,6 +67,9 @@ function toast(msg) {
 }
 
 /* ---------- menu (MealViewer) ---------- */
+// Two-entrée days list an "-OR-" item between the entrées. It isn't food, so it's dropped.
+const OR_ITEM = /^\W*or\W*$/i;
+function stripOr(st) { for (const sc of Object.values(st.schools || {})) for (const m of Object.values(sc.menus || {})) for (const k of ['breakfast', 'lunch']) if (m[k]) m[k] = m[k].filter(i => !OR_ITEM.test(i.name)); return st; }
 function parseMealViewer(j) {
   const out = {};
   for (const day of j.menuSchedules || []) {
@@ -76,7 +79,7 @@ function parseMealViewer(j) {
       const k = /breakfast/i.test(b.blockName) ? 'breakfast' : /lunch/i.test(b.blockName) ? 'lunch' : null;
       if (!k) continue;
       for (const line of b.cafeteriaLineList?.data || [])
-        for (const f of line.foodItemList?.data || [])
+        for (const f of line.foodItemList?.data || []) if (!OR_ITEM.test(f.item_Name))
           m[k].push({ name: f.item_Name.trim(), type: f.item_Type, portion: f.portionUnit || '', allergens: (f.allergens || []).map(a => a.name) });
     }
     if (m.breakfast.length || m.lunch.length) out[d] = m;
@@ -109,7 +112,7 @@ async function loadWeek(mon, force = false) {
   } catch (e) {
     ui.menuStatus[mon] = 'offline';
     if (typeof MENU_SNAPSHOT !== 'undefined')
-      for (const [d, m] of Object.entries(MENU_SNAPSHOT)) if (d >= mon && d <= addDays(mon, 4) && !s.menus[d]) s.menus[d] = m;
+      for (const [d, m] of Object.entries(MENU_SNAPSHOT)) if (d >= mon && d <= addDays(mon, 4) && !s.menus[d]) s.menus[d] = { breakfast: m.breakfast.filter(i => !OR_ITEM.test(i.name)), lunch: m.lunch.filter(i => !OR_ITEM.test(i.name)) };
   }
   save(); render();
 }
@@ -176,8 +179,13 @@ function plan(date, { forecast = false } = {}) {
   const items = [];
   if (m) {
     for (const i of m.breakfast) items.push({ meal: 'Breakfast', name: i.name, type: i.type, portion: i.portion, servings: i.type === 'MILK' ? milkShare(i.name, bMake, m.breakfast) : bMake });
+    const entrees = m.lunch.filter(i => i.type === 'ENTREES'), split = s.entreeSplit?.[date] || {};
+    // Two entrées share the main lunch count: the split typed on the production record, otherwise even.
+    const typed = entrees.filter(i => split[norm(i.name)] != null), rest = entrees.filter(i => split[norm(i.name)] == null);
+    const left = Math.max(0, mainMake - sum(typed.map(i => split[norm(i.name)])));
+    const entreeN = i => { const k = rest.indexOf(i); return split[norm(i.name)] ?? Math.floor(left / rest.length) + (k < left % rest.length ? 1 : 0); };
     for (const i of m.lunch) {
-      const n = isMainItem(i) ? mainMake : i.type === 'MILK' ? milkShare(i.name, lunchMake, m.lunch) : lunchMake;
+      const n = i.type === 'ENTREES' && entrees.length > 1 ? entreeN(i) : isMainItem(i) ? mainMake : i.type === 'MILK' ? milkShare(i.name, lunchMake, m.lunch) : lunchMake;
       items.push({ meal: 'Lunch', name: i.name, type: i.type, portion: i.portion, servings: n });
     }
   }
@@ -219,6 +227,104 @@ function undoServed(date) {
   save();
 }
 
+/* ---------- production record ---------- */
+// One printed sheet per meal and grade group. Everything the app knows is filled in;
+// the kitchen manager fixes any box on screen, and the screen is exactly what prints.
+const REC_SHEETS = [['breakfast', 'k5'], ['lunch', 'k5'], ['breakfast', 'prek'], ['lunch', 'prek']];
+const GROUP_LABEL = { k5: 'K–5', prek: 'Pre-K' };
+const hasPrek = () => S().settings.prek !== false;
+const recSheets = () => REC_SHEETS.filter(([, g]) => g === 'k5' || hasPrek());
+function recStore() {
+  const s = S();
+  s.recEdits ||= {}; s.entreeSplit ||= {};
+  s.portions ||= { k5: {}, prek: {} }; s.credits ||= { k5: {}, prek: {} };
+  s.prekSkip ||= { breakfast: {}, lunch: {} };
+  return s;
+}
+function plural(w) {
+  if (!w || /^(oz|lb|lbs|each|ea|gal|qt|pt|cs|fl oz)$/i.test(w)) return w;
+  if (/(s|x|ch|sh)$/i.test(w)) return w + 'es';
+  if (/[^aeiou]y$/i.test(w)) return w.slice(0, -1) + 'ies';
+  if (/af$/i.test(w)) return w.slice(0, -1) + 'ves';
+  return w + 's';
+}
+// Used amounts as a decimal of the pack ("1.5 cases"), or in recipe units when it's under a tenth of a pack.
+function packAmt(it, q) {
+  if (it.packSize && q / it.packSize >= 0.1) { const n = round(q / it.packSize, 1); return `${n} ${n === 1 ? it.packName : plural(it.packName)}`; }
+  const n = round(q, 1); return `${n} ${n === 1 ? it.unit : plural(it.unit)}`;
+}
+function usedText(name, servings) {
+  const rec = S().recipes[norm(name)];
+  if (!rec || !servings) return '';
+  return rec.ingredients.map(g => { const it = invById(g.inv); return it ? `${it.name} ${packAmt(it, g.qty * servings)}` : ''; }).filter(Boolean).join(' · ');
+}
+const realPortion = p => /\d/.test(p || '');
+
+function recRows(date, meal, group) {
+  const s = recStore(), m = s.menus[date];
+  if (!m || isDayOff(date)) return { rows: [], hidden: [] };
+  const sk = meal + '-' + group, ed = s.recEdits[date]?.[sk] || {}, prek = group === 'prek';
+  const skip = i => prek ? s.prekSkip[meal][norm(i.name)] : ed[norm(i.name)]?.hide;
+  const list = m[meal].filter(i => !skip(i)), hidden = m[meal].filter(skip);
+  const p = plan(date), counted = hasCounts(date);
+  const pk = s.counts[date]?.prek?.[meal];
+  const rows = list.map(i => {
+    let planned = null;
+    const ents = list.filter(x => x.type === 'ENTREES');
+    if (prek) planned = pk == null ? null : i.type === 'MILK' ? milkShare(i.name, pk, list)
+      : i.type === 'ENTREES' && ents.length > 1 ? Math.floor(pk / ents.length) + (ents.indexOf(i) < pk % ents.length ? 1 : 0) : pk;
+    else if (counted) planned = p.items.find(x => x.meal === (meal === 'lunch' ? 'Lunch' : 'Breakfast') && x.name === i.name)?.servings ?? null;
+    const key = norm(i.name), remembered = s.portions[group][key];
+    return { key, name: i.name, type: i.type, mv: true, planned, portion: prek ? remembered ?? i.portion : i.portion, portionMv: !(prek && remembered != null) };
+  });
+  if (meal === 'lunch' && !prek) for (const r of p.rows.slice(1))
+    rows.push({ key: norm(r.dish), name: r.dish, type: 'ALTERNATE', alt: true, planned: counted ? r.make : null, portion: s.portions.k5[norm(r.dish)] ?? '', portionMv: false });
+  for (const r of rows) {
+    const e = ed[r.key] || {};
+    if (e.name != null) r.name = e.name;
+    if (e.portion != null) r.portion = e.portion;
+    if (e.planned != null) r.planned = e.planned === '' ? null : +e.planned;
+    r.used = e.used ?? usedText(r.name, r.planned);
+    r.usedAuto = e.used == null;
+    r.comp = s.credits[group][r.key] ?? '';
+    r.left = e.left ?? leftoverText(date, meal, group, r, rows);
+  }
+  return { rows, hidden };
+}
+// After "Mark served", leftovers from the Production page carry over to the K-5 lunch sheet.
+function leftoverText(date, meal, group, r, rows) {
+  const sv = S().served[date];
+  if (!sv || meal !== 'lunch' || group !== 'k5') return '';
+  const entrees = rows.filter(x => x.type === 'ENTREES');
+  const row = r.alt ? sv.rows.find(x => x.key === 'alt:' + r.name) : r.type === 'ENTREES' && entrees.length === 1 ? sv.rows.find(x => x.key === 'main') : null;
+  if (!row) return '';
+  return row.short ? `${row.short} short` : `${row.leftover} left`;
+}
+function saveRecEdit(date, sk, key, field, val) {
+  const s = recStore(), [meal, group] = sk.split('-');
+  val = val.replace(/\s+/g, ' ').trim();
+  if (field === 'comp') { if (val) s.credits[group][key] = val; else delete s.credits[group][key]; }
+  else if (field === 'portion' && (group === 'prek' || !(s.menus[date]?.[meal] || []).some(i => norm(i.name) === key))) {
+    if (val) s.portions[group][key] = val; else delete s.portions[group][key];
+  } else if (field === 'planned' && sk === 'lunch-k5' && (s.menus[date]?.lunch || []).some(i => i.type === 'ENTREES' && norm(i.name) === key)) {
+    const sp = (s.entreeSplit[date] ||= {});
+    if (val === '' || isNaN(+val)) delete sp[key]; else sp[key] = Math.max(0, Math.round(+val));
+  } else {
+    const e = (((s.recEdits[date] ||= {})[sk] ||= {})[key] ||= {});
+    if (field === 'planned' && val !== '' && isNaN(+val)) return;
+    e[field] = val;
+  }
+  save();
+}
+function recCounts(date, meal, group) {
+  const c = S().counts[date];
+  if (group === 'prek') return c?.prek?.[meal] ?? null;
+  if (meal === 'breakfast') return c?.breakfast ?? null;
+  if (!hasCounts(date)) return null;
+  const st = sum(Object.values(c.staff || {}).map(Number));
+  return { students: sum(Object.values(totals(date))) - st, staff: st };
+}
+
 /* ---------- order request ---------- */
 function orderCalc() {
   const s = S(), days = schoolDaysFrom(ui.orderFrom, s.settings.orderDays);
@@ -255,7 +361,7 @@ function orderText(o) {
 }
 
 /* ---------- rendering ---------- */
-const TABS = [['week', 'This week'], ['counts', 'Counts'], ['plan', 'Production'], ['inventory', 'Inventory'], ['order', 'Order request'], ['recipes', 'Recipes'], ['tips', 'Tips'], ['settings', 'Settings']];
+const TABS = [['week', 'This week'], ['counts', 'Counts'], ['plan', 'Production'], ['records', 'Print records'], ['inventory', 'Inventory'], ['order', 'Order request'], ['recipes', 'Recipes'], ['tips', 'Tips'], ['settings', 'Settings']];
 
 function render() {
   const s = S();
@@ -264,7 +370,7 @@ function render() {
   document.getElementById('lock-btn').hidden = !state.pin;
   document.getElementById('nav').innerHTML = TABS.map(([k, l]) => `<button class="tab${ui.tab === k ? ' on' : ''}" data-act="tab" data-tab="${k}">${l}${k === 'inventory' && lowCount() ? ` <span class="badge">${lowCount()}</span>` : ''}</button>`).join('');
   const view = document.getElementById('view');
-  const fns = { week: viewWeek, counts: viewCounts, plan: viewPlan, inventory: viewInventory, order: viewOrder, recipes: viewRecipes, tips: viewTips, settings: viewSettings };
+  const fns = { week: viewWeek, counts: viewCounts, plan: viewPlan, records: viewRecords, inventory: viewInventory, order: viewOrder, recipes: viewRecipes, tips: viewTips, settings: viewSettings };
   view.innerHTML = fns[ui.tab]();
   try { localStorage.setItem(STORE_KEY + ':ui', JSON.stringify({ tab: ui.tab, date: ui.date })); } catch (e) { }
 }
@@ -428,7 +534,7 @@ function dayFolder(d) {
         <div><dt>Breakfast</dt><dd>${p && p.bCount ? p.bCount : '—'}</dd></div>
       </dl>
       <div class="status">${dayStatus(d)}${p && p.missing.length ? `<span class="pill warn">${p.missing.length} need recipe</span>` : ''}</div>
-      <div class="actions"><button class="btn" data-act="goto" data-tab="counts" data-date="${d}">Counts</button><button class="btn ghost" data-act="goto" data-tab="plan" data-date="${d}">Production</button></div>
+      <div class="actions"><button class="btn" data-act="goto" data-tab="counts" data-date="${d}">Counts</button><button class="btn ghost" data-act="goto" data-tab="plan" data-date="${d}">Production</button><button class="btn ghost" data-act="goto" data-tab="records" data-date="${d}">🖨️ Records</button></div>
     </div>
     ${m ? `<div><h4>Lunch</h4><ul class="menu-list">${list(m.lunch.filter(i => i.type !== 'ENTREES'))}</ul></div>
     <div><h4>Breakfast</h4><ul class="menu-list">${list(m.breakfast)}</ul></div>
@@ -460,6 +566,8 @@ function viewCounts() {
     <section class="panel">
       <h3>Breakfast count</h3>
       <label class="field"><span>Students eating breakfast</span><input type="number" min="0" id="breakfast-count" data-bcount value="${c.breakfast ?? ''}"></label>
+      ${hasPrek() ? `<h3>Pre-K</h3><div class="formrow"><label class="field inline"><span>Pre-K breakfast</span><input type="number" min="0" class="sm" data-prek="breakfast" value="${c.prek?.breakfast ?? ''}"></label>
+      <label class="field inline"><span>Pre-K lunch</span><input type="number" min="0" class="sm" data-prek="lunch" value="${c.prek?.lunch ?? ''}"></label></div>` : ''}
       <p class="small muted" id="sheets-status">${sheetsIn(d)} of ${s.classes.length} sheets entered.</p>
       <button class="btn" data-act="goto" data-tab="plan" data-date="${d}">See production plan →</button>
     </section>
@@ -539,6 +647,83 @@ function viewPlan() {
       </tbody></table>
       <button class="btn" data-act="mark-served" ${p.lunchMake || p.bMake ? '' : 'disabled'}>Mark served and subtract from inventory</button>`}
   </section>`;
+}
+
+function recSheet(date, meal, group) {
+  const s = S(), sk = meal + '-' + group, { rows, hidden } = recRows(date, meal, group);
+  const ce = (r, f, val, extra = '') => `<span class="ce${extra}" contenteditable="true" spellcheck="false" role="textbox" data-rec="${sk}|${esc(r.key)}|${f}" aria-label="${esc(f)} for ${esc(r.name)}">${esc(val ?? '')}</span>`;
+  const entrees = rows.filter(r => r.type === 'ENTREES');
+  const menuNames = [entrees.map(r => esc(r.name)).join(' <i>or</i> '), ...rows.filter(r => r.mv && r.type !== 'ENTREES').map(r => esc(r.name))].filter(Boolean);
+  const alts = rows.filter(r => r.alt);
+  const blanks = Math.max(2, 12 - rows.length);
+  const cnt = recCounts(date, meal, group);
+  const ordered = cnt == null ? '' : typeof cnt === 'number' ? `${cnt}` : `${cnt.students} students${cnt.staff ? ` · ${cnt.staff} staff` : ''}`;
+  // Rows get shorter on busy days so every sheet stays on one page.
+  const n = rows.length + blanks, dense = n > 15 ? ' dense tight' : n > 12 ? ' dense' : '';
+  return `<article class="sheet${dense}" data-sk="${sk}" aria-label="${meal} ${GROUP_LABEL[group]} production record">
+    <div class="sh-head">
+      <div class="sh-title"><h3>Food Production Record</h3><span class="meal">${meal === 'lunch' ? '🍽️ Lunch' : '🍳 Breakfast'}</span></div>
+      <div class="box sh-info"><span>Site <b>${esc(s.name)}</b></span><span>Date <b>${fmtDay(date, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}</b></span><span>Grades <b>${GROUP_LABEL[group]}</b></span></div>
+    </div>
+    <div class="box sh-menu"><b>Menu:</b> ${menuNames.join(' · ') || '—'}${alts.length ? ` · <i>Daily alternates:</i> ${alts.map(r => esc(r.name)).join(', ')}` : ''}</div>
+    <table class="sh">
+      <colgroup><col style="width:19%"><col style="width:7%"><col style="width:6%"><col style="width:21%"><col style="width:12%"><col style="width:6%"><col style="width:6%"><col style="width:7%"><col style="width:5.3%"><col style="width:5.3%"><col style="width:5.3%"></colgroup>
+      <thead>
+        <tr><th rowspan="2">Menu item</th><th rowspan="2">Portion</th><th rowspan="2">Planned</th><th rowspan="2">Food used<small>what goes in it</small></th><th rowspan="2">Meal components<small>(credits)</small></th>
+          <th colspan="2">Served</th><th rowspan="2">Leftover<small>or short</small></th><th colspan="3">Temp °F<small>3 checks during prep</small></th></tr>
+        <tr><th>Students</th><th>Adults</th><th>1</th><th>2</th><th>3</th></tr>
+      </thead>
+      <tbody>
+        ${rows.map((r, i) => `<tr class="${r.alt && !rows[i - 1]?.alt ? 'grp' : ''}${!r.alt && rows[i - 1]?.alt ? 'grp' : ''}">
+          <td class="b${r.mv ? ' chk' : ''}"><span class="emo" aria-hidden="true">${dishEmojis(r.name)}</span> ${ce(r, 'name', r.name)}${r.alt ? ' <small>alt</small>' : ''}<button class="x noprint" data-act="rec-hide" data-sk="${sk}" data-key="${esc(r.key)}" title="Take off this sheet" aria-label="Take ${esc(r.name)} off this sheet">×</button></td>
+          <td class="n${r.portionMv ? ' chk' : ''}">${ce(r, 'portion', r.portion)}${realPortion(r.portion) ? '' : `<span class="flag noprint">${r.portion ? 'check' : 'add'}</span>`}</td>
+          <td class="n${r.type === 'ENTREES' && entrees.length > 1 ? ' chk' : ''}">${ce(r, 'planned', r.planned ?? '')}</td>
+          <td class="ing">${ce(r, 'used', r.used)}${!s.recipes[norm(r.name)] && r.usedAuto ? `<button class="flag link noprint" data-act="edit-recipe" data-name="${esc(r.name)}">no recipe</button>` : ''}</td>
+          <td class="ing">${ce(r, 'comp', r.comp)}</td>
+          <td></td><td></td>
+          <td class="n">${ce(r, 'left', r.left)}</td>
+          <td></td><td></td><td></td></tr>`).join('')}
+        ${'<tr class="blank"><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>'.repeat(blanks)}
+      </tbody>
+    </table>
+    <div class="sh-foot">
+      <div class="box"><div class="row"><span>Ordered (${group === 'prek' ? 'Pre-K count' : meal === 'lunch' ? 'class sheets' : 'breakfast count'})</span><b>${ordered || '&nbsp;'}</b></div><div class="row"><span>Student meals served</span><b></b></div><div class="row"><span>Adult meals served</span><b></b></div></div>
+      <div class="box">Comments</div>
+      <div class="box">Prepared by (name &amp; signature)<div class="sig"></div></div>
+    </div>
+    <div class="sh-tools noprint">
+      ${hidden.length ? `<button class="link small" data-act="rec-unhide" data-sk="${sk}">Show ${hidden.length} item${hidden.length > 1 ? 's' : ''} taken off (${hidden.map(i => esc(i.name)).join(', ')})</button>` : ''}
+      ${s.recEdits[date]?.[sk] || (sk === 'lunch-k5' && s.entreeSplit[date]) ? `<button class="link small" data-act="rec-reset" data-sk="${sk}">Undo my changes on this sheet</button>` : ''}
+    </div>
+  </article>`;
+}
+
+function viewRecords() {
+  const s = recStore(), d = ui.date;
+  ensureMenus([d]);
+  const m = s.menus[d], sheets = recSheets();
+  const head = `<div class="row-head noprint"><h2>Production records · ${fmtDay(d, { weekday: 'long', month: 'long', day: 'numeric' })}</h2>${menuNote(d)}</div><div class="noprint">${dayChips(d)}</div>`;
+  if (isDayOff(d)) return head + '<p class="callout">🏖️ No school this day. Nothing to print.</p>';
+  if (!m) return head + '<p class="panel">No menu for this day yet, so there are no records to print.</p>';
+  const pk = s.counts[d]?.prek || {};
+  const p = plan(d), entrees = m.lunch.filter(i => i.type === 'ENTREES');
+  const warn = [];
+  if (!hasCounts(d)) warn.push(`Class sheets aren't entered yet, so "Planned" is blank on the K–5 sheets. <button class="link" data-act="goto" data-tab="counts" data-date="${d}">Enter counts</button>, or print now and write them in.`);
+  if (entrees.length > 1 && hasCounts(d) && !Object.keys(s.entreeSplit[d] || {}).length) warn.push(`Two entrées today. The ${p.rows[0].make} main lunches are split evenly between them. Fix the split in "Planned" on the lunch sheet.`);
+  if (p.missing.length) warn.push(`No recipe yet for ${p.missing.map(n => `<button class="link" data-act="edit-recipe" data-name="${esc(n)}">${esc(n)}</button>`).join(', ')}, so "Food used" is blank there.`);
+  return head + `
+  <section class="panel rec-tools noprint">
+    <div class="rec-go">
+      <button class="btn big" data-act="print-records">🖨️ Print ${sheets.length} sheets</button>
+      <p class="small">Each sheet prints on its own page, sideways. <b>Yellow boxes come from MealViewer: take a quick look.</b> Click any box to fix it. Changes save by themselves.</p>
+    </div>
+    ${hasPrek() ? `<div class="formrow prek-in"><b>Pre-K today:</b>
+      <label>Breakfast <input type="number" min="0" class="sm" data-prek="breakfast" value="${pk.breakfast ?? ''}"></label>
+      <label>Lunch <input type="number" min="0" class="sm" data-prek="lunch" value="${pk.lunch ?? ''}"></label></div>` : ''}
+    ${warn.length ? `<ul class="warns">${warn.map(w => `<li>${w}</li>`).join('')}</ul>` : ''}
+    <p class="small muted">Meal components and the portions you type for alternates and Pre-K are remembered for next time.</p>
+  </section>
+  <div class="sheets">${sheets.map(([meal, g]) => recSheet(d, meal, g)).join('')}</div>`;
 }
 
 function viewInventory() {
@@ -696,6 +881,7 @@ function viewSettings() {
       <h3>Alternates (every day)</h3>
       <textarea id="alts" rows="5">${esc(s.alternates.join('\n'))}</textarea>
       <p class="small muted">One per line, matching the columns on the class sheet.</p>
+      <label class="check-field"><input type="checkbox" id="set-prek" ${hasPrek() ? 'checked' : ''}> This school has Pre-K (prints separate Pre-K production records)</label>
     </section>
     <section class="panel">
       <h3>Extras and estimates</h3>
@@ -942,6 +1128,20 @@ const actions = {
     }));
     markServed(ui.date, rows); toast('Marked served. Inventory updated.'); render();
   },
+  'print-records': () => { document.activeElement?.blur?.(); setTimeout(() => window.print(), 50); },
+  'rec-hide': el => {
+    const s = recStore(), [meal, group] = el.dataset.sk.split('-'), k = el.dataset.key;
+    if (group === 'prek') { s.prekSkip[meal][k] = true; toast('Taken off. Pre-K sheets will leave it off from now on.'); }
+    else ((((s.recEdits[ui.date] ||= {})[el.dataset.sk] ||= {})[k] ||= {}).hide = true);
+    save(); render();
+  },
+  'rec-unhide': el => {
+    const s = recStore(), [meal, group] = el.dataset.sk.split('-');
+    if (group === 'prek') s.prekSkip[meal] = {};
+    else for (const e of Object.values(s.recEdits[ui.date]?.[el.dataset.sk] || {})) delete e.hide;
+    save(); render();
+  },
+  'rec-reset': el => { const s = recStore(); delete s.recEdits[ui.date]?.[el.dataset.sk]; if (el.dataset.sk === 'lunch-k5') delete s.entreeSplit[ui.date]; save(); toast('Sheet back to what the app filled in'); render(); },
   'undo-served': () => { undoServed(ui.date); toast('Undone. Stock put back.'); render(); },
   'inv-action': el => { ui.invAction = ui.invAction?.type === el.dataset.type && !el.dataset.inv ? null : { type: el.dataset.type, inv: el.dataset.inv || ui.invAction?.inv }; render(); document.getElementById('tx-qty')?.focus(); },
   'inv-filter': el => { ui.invFilter = el.dataset.f; render(); },
@@ -1028,15 +1228,35 @@ document.addEventListener('change', e => {
   else if (t.id === 'order-days') { s.settings.orderDays = Math.max(1, +t.value || 10); save(); render(); }
   else if (t.dataset.set) { s[t.dataset.set] = t.value.trim(); if (t.dataset.set === 'mvSlug') { s.menusFetched = {}; } save(); render(); }
   else if (t.dataset.setn) { s.settings[t.dataset.setn] = +t.value || 0; save(); }
+  else if (t.dataset.prek) { const c = dayCounts(ui.date); (c.prek ||= {})[t.dataset.prek] = t.value === '' ? null : Math.max(0, +t.value); save(); render(); }
+  else if (t.id === 'set-prek') { s.settings.prek = t.checked; save(); render(); }
   else if (t.dataset.est) { s.settings.estimate[t.dataset.est] = +t.value || 0; save(); }
   else if (t.id === 'alts') { s.alternates = t.value.split('\n').map(x => x.trim()).filter(Boolean); save(); render(); }
   else if (t.dataset.cls) { s.classes.find(c => c.id === t.dataset.cls)[t.dataset.f] = t.value.trim(); save(); }
   else if (t.id === 'pin-idle') { state.pin.idleMin = +t.value; save(); toast('Saved'); }
   else if (t.id === 'school-switch') { state.current = t.value; save(); render(); }
   else if (t.id === 'import-file' && t.files[0]) {
-    t.files[0].text().then(txt => { const j = JSON.parse(txt); if (!j.schools) throw new Error(); state = j; save(); toast('Backup restored'); render(); }).catch(() => toast("That file isn't a Kitchen Manager backup."));
+    t.files[0].text().then(txt => { const j = JSON.parse(txt); if (!j.schools) throw new Error(); state = stripOr(j); save(); toast('Backup restored'); render(); }).catch(() => toast("That file isn't a Kitchen Manager backup."));
   }
 });
+
+// Production record boxes: save when you leave a box, then refill the boxes that depend on it.
+document.addEventListener('focusout', e => {
+  const t = e.target;
+  if (!t.dataset?.rec) return;
+  const [sk, key, field] = t.dataset.rec.split('|');
+  if ((t.dataset.v ?? null) === t.textContent) return;
+  saveRecEdit(ui.date, sk, key, field, t.textContent);
+  // Redraw only this sheet, so a click on Print (or another box) still lands.
+  setTimeout(() => {
+    const art = document.querySelector(`article.sheet[data-sk="${sk}"]`); if (!art) return;
+    const focus = document.activeElement?.dataset?.rec, [meal, group] = sk.split('-');
+    art.outerHTML = recSheet(ui.date, meal, group);
+    if (focus) document.querySelector(`[data-rec="${CSS.escape(focus)}"]`)?.focus();
+  }, 0);
+});
+document.addEventListener('focusin', e => { if (e.target.dataset?.rec) e.target.dataset.v = e.target.textContent; });
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.dataset?.rec) { e.preventDefault(); e.target.blur(); } });
 
 document.addEventListener('submit', async e => {
   e.preventDefault();
@@ -1082,7 +1302,7 @@ document.addEventListener('submit', async e => {
 });
 
 /* ---------- start ---------- */
-state = load();
+state = stripOr(load());
 try { const u = JSON.parse(localStorage.getItem(STORE_KEY + ':ui') || '{}'); if (u.tab) ui.tab = u.tab; if (u.date) ui.date = u.date; } catch (e) { }
 ui.date = nextWeekday(ui.date || todayIso());
 render();
