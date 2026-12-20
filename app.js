@@ -669,7 +669,7 @@ function recSheet(date, meal, group) {
     <table class="sh">
       <colgroup><col style="width:19%"><col style="width:7%"><col style="width:6%"><col style="width:21%"><col style="width:12%"><col style="width:6%"><col style="width:6%"><col style="width:7%"><col style="width:5.3%"><col style="width:5.3%"><col style="width:5.3%"></colgroup>
       <thead>
-        <tr><th rowspan="2">Menu item</th><th rowspan="2">Portion</th><th rowspan="2">Planned</th><th rowspan="2">Food used<small>what goes in it</small></th><th rowspan="2">Meal components<small>(credits)</small></th>
+        <tr><th rowspan="2">Menu item</th><th rowspan="2">Portion</th><th rowspan="2">Planned</th><th rowspan="2">Food used<small>what goes in it</small></th><th rowspan="2">Component contributions</th>
           <th colspan="2">Served</th><th rowspan="2">Leftover<small>or short</small></th><th colspan="3">Temp °F<small>3 checks during prep</small></th></tr>
         <tr><th>Students</th><th>Adults</th><th>1</th><th>2</th><th>3</th></tr>
       </thead>
@@ -721,7 +721,7 @@ function viewRecords() {
       <label>Breakfast <input type="number" min="0" class="sm" data-prek="breakfast" value="${pk.breakfast ?? ''}"></label>
       <label>Lunch <input type="number" min="0" class="sm" data-prek="lunch" value="${pk.lunch ?? ''}"></label></div>` : ''}
     ${warn.length ? `<ul class="warns">${warn.map(w => `<li>${w}</li>`).join('')}</ul>` : ''}
-    <p class="small muted">Meal components and the portions you type for alternates and Pre-K are remembered for next time.</p>
+    <p class="small muted">Component contributions and the portions you type for alternates and Pre-K are remembered for next time.</p>
   </section>
   <div class="sheets">${sheets.map(([meal, g]) => recSheet(d, meal, g)).join('')}</div>`;
 }
